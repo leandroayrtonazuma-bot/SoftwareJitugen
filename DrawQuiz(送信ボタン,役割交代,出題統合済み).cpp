@@ -15,7 +15,7 @@
 ////////////////////////////////////////////////////////////////////////////////
 //
 //  ヘッダファイル
-//aaaa
+//
 #include <Windows.h>
 #include <WinSock.h>
 #include <stdio.h>
@@ -56,6 +56,11 @@
 
 #define MAX_MESSAGE     128         // メッセージの最大要素数
 #define MAX_ARRAY       10000       // 配列の最大要素数
+
+//　タイマー用定数
+//
+#define TIME_LIMIT_MS   60000           // 制限時間（60秒 = 60000ミリ秒）
+#define IDT_LIMIT_TIMER 1               // 定期時間チェック用タイマーID
 
 // ★追加
 #define PEN_WIDTH       3               // ペンの太さ
@@ -113,6 +118,11 @@ int  penColor = 0;                              // いま選んでいるペン�
 HPEN hPenBlack;                     //黒ペン
 HPEN hPenBrown;                     //茶ペン(相手用)
 
+
+//　タイマー状態管理用変数
+DWORD startTick = 0;                    // タイマー開始時刻（ミリ秒単位のティック値）
+BOOL isTimerRunning = FALSE;            // タイマーが稼働中かどうか（TRUE: 稼働中, FALSE: 停止中）
+
 const RECT d = { 10, 100, 750, 550 };  //描画領域(左上隅のx座標, 左上隅のy座標, 右下隅のx座標, 右下隅のy座標)
 
 int n;                  //カウンタ(自分用)
@@ -157,6 +167,12 @@ void WindowInit(HWND hWnd);                             // ウィンドウ初期
 LRESULT CALLBACK OnPaint(HWND, UINT, WPARAM, LPARAM);  // 描画関数
 void setData(int f, int x, int y);                   // 描画情報を入れる
 BOOL checkMousePos(int x, int y);           // マウスの位置がキャンパスの中かどうか判定する
+
+void TimerStart();                      // タイマー開始（開始時刻を記録）
+void TimerStop();                       // タイマー停止
+DWORD GetElapsedMs();                   // 経過時間（ミリ秒）を計算
+DWORD GetRemainingMs();                 // 残り時間（ミリ秒）を計算
+BOOL IsTimeUp();                        // 制限時間に達したか判定
 
 int loadQuestion();                        //お題をテキストファイルから読み込む
 std::string giveQuestion(int flag);                        //読み込んだ配列から出題する
@@ -386,6 +402,8 @@ LRESULT CALLBACK WindowProc(HWND hWnd, UINT uMsg, WPARAM wP, LPARAM lP)
                 EnableWindow(hWndAccept, TRUE);     // [接続待ち]有効
                 EnableWindow(hWndReject, FALSE);    // [切断]    無効
                 SetFocus(hWndHost);         // フォーカス指定
+                TimerStart();                                   // 制限時間のカウント開始
+                SetTimer(hWnd, IDT_LIMIT_TIMER, 200, NULL);     // 200msごとにWM_TIMERを発生させる
                 return 0L;
             }
             return 0L;
@@ -403,6 +421,8 @@ LRESULT CALLBACK WindowProc(HWND hWnd, UINT uMsg, WPARAM wP, LPARAM lP)
                 EnableWindow(hWndAccept, TRUE);     // [接続待ち]有効
                 EnableWindow(hWndReject, FALSE);    // [切断]    無効
                 SetFocus(hWndHost);         // フォーカス指定
+                TimerStart();                                   // 制限時間のカウント開始
+                SetTimer(hWnd, IDT_LIMIT_TIMER, 200, NULL);     // 200msごとにWM_TIMERを発生させる
                 return 0L;
             }
 
@@ -458,6 +478,22 @@ LRESULT CALLBACK WindowProc(HWND hWnd, UINT uMsg, WPARAM wP, LPARAM lP)
 
         return 0L;
 
+    case WM_TIMER:      // 定期タイマーイベント（時間経過チェックと画面更新）
+     if (wP == IDT_LIMIT_TIMER) {
+         if (IsTimeUp()) {                   // 制限時間に達したか判定
+             TimerStop();                    // タイマーを停止
+             KillTimer(hWnd, IDT_LIMIT_TIMER); // Win32タイマーを解除
+             InvalidateRect(hWnd, NULL, TRUE); // 画面全体を最新表示に更新
+
+             MessageBox(hWnd, "制限時間になりました！", "Time Up", MB_OK | MB_ICONINFORMATION);
+         }
+         else {
+             RECT timerRect = { 440, 10, 750, 55 };
+             InvalidateRect(hWnd, &timerRect, TRUE);
+         }
+     }
+     return 0L;
+
     case WM_PAINT:      // 再描画
         return OnPaint(hWnd, uMsg, wP, lP);
 
@@ -468,6 +504,8 @@ LRESULT CALLBACK WindowProc(HWND hWnd, UINT uMsg, WPARAM wP, LPARAM lP)
         DeleteObject(hPenBlack);    // 黒ペン削除
         DeleteObject(hPenBrown);    // 茶ペン削除
         PostQuitMessage(0);
+        TimerStop();
+        KillTimer(hWnd, IDT_LIMIT_TIMER);
         return 0L;
     default:
         return DefWindowProc(hWnd, uMsg, wP, lP);  // 標準メッセージ処理
@@ -628,6 +666,15 @@ LRESULT CALLBACK OnPaint(HWND hWnd, UINT uMsg, WPARAM wP, LPARAM lP)
             LineTo(hdc, pos2[i].x, pos2[i].y);
         }
     }
+    char timeBuf[64];
+    DWORD remSec = (GetRemainingMs() + 999) / 1000; // 切り上げで残り秒数を算出
+    if (isTimerRunning) {
+        sprintf_s(timeBuf, sizeof(timeBuf), "残り時間: %lu 秒", remSec);
+    }
+    else {
+        sprintf_s(timeBuf, sizeof(timeBuf), "タイマー停止中");
+    }
+    TextOut(hdc, 440, 25, timeBuf, (int)strlen(timeBuf));
 
     EndPaint(hWnd, &ps);
 
@@ -660,6 +707,58 @@ BOOL checkMousePos(int x, int y)
         return TRUE;
     }
     return FALSE;
+}
+
+////////////////////////////////////////////////////////////////////////////////
+//
+//  タイマー関数の本体
+//
+
+void TimerStart()
+{
+    startTick = GetTickCount();         // 「今」の時刻を開始時刻として保存
+    isTimerRunning = TRUE;
+}
+
+void TimerStop()
+{
+    isTimerRunning = FALSE;
+}
+
+DWORD GetElapsedMs()
+{
+    if (!isTimerRunning) {
+        return 0;
+    }
+
+    DWORD nowTick = GetTickCount();     // 「今」の時刻を取得
+    if (nowTick >= startTick) {
+        return nowTick - startTick;
+    }
+    else {
+        return (0xFFFFFFFF - startTick) + nowTick + 1;
+    }
+}
+
+DWORD GetRemainingMs()
+{
+    if (!isTimerRunning) {
+        return TIME_LIMIT_MS;
+    }
+
+    DWORD elapsed = GetElapsedMs();
+    if (elapsed >= TIME_LIMIT_MS) {
+        return 0;
+    }
+    return TIME_LIMIT_MS - elapsed;
+}
+
+BOOL IsTimeUp()
+{
+    if (!isTimerRunning) {
+        return FALSE;
+    }
+    return (GetElapsedMs() >= TIME_LIMIT_MS) ? TRUE : FALSE;
 }
 
 ////////////////////////////////////////////////////////////////////////////////

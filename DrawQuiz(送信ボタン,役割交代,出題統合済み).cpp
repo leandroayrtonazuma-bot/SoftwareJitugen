@@ -321,6 +321,8 @@ LRESULT CALLBACK WindowProc(HWND hWnd, UINT uMsg, WPARAM wP, LPARAM lP)
                 sv_sock = INVALID_SOCKET;
             }
             phe = NULL;
+            TimerStop();
+            KillTimer(hWnd, IDT_LIMIT_TIMER);
             EnableWindow(hWndHost, TRUE);       // [HostName]有効
             EnableWindow(hWndConnect, TRUE);    // [接続]    有効
             EnableWindow(hWndAccept, TRUE);     // [接続待ち]有効
@@ -397,6 +399,9 @@ LRESULT CALLBACK WindowProc(HWND hWnd, UINT uMsg, WPARAM wP, LPARAM lP)
                 SetFocus(hWndHost);         // フォーカス指定
                 return 0L;
             }
+
+            TimerStart();                                   // 制限時間のカウント開始
+            SetTimer(hWnd, IDT_LIMIT_TIMER, 200, NULL);     // 200msごとにWM_TIMERを発生させる
             return 0L;
         }/* end of case FD_ACCEPT: */
 
@@ -415,6 +420,8 @@ LRESULT CALLBACK WindowProc(HWND hWnd, UINT uMsg, WPARAM wP, LPARAM lP)
                 return 0L;
             }
 
+            TimerStart();                                   // 制限時間のカウント開始
+            SetTimer(hWnd, IDT_LIMIT_TIMER, 200, NULL);     // 200msごとにWM_TIMERを発生させる
             return 0L;
 
         case FD_READ:       //メッセージ受信
@@ -466,13 +473,25 @@ LRESULT CALLBACK WindowProc(HWND hWnd, UINT uMsg, WPARAM wP, LPARAM lP)
 
         return 0L;
 
+    case WM_TIMER:      // 定期タイマーイベント（時間経過チェックと画面更新）
+        if (wP == IDT_LIMIT_TIMER) {
+            if (IsTimeUp()) {                   // 制限時間に達したか判定
+                TimerStop();                    // タイマーを停止
+                KillTimer(hWnd, IDT_LIMIT_TIMER); // Win32タイマーを解除
+                InvalidateRect(hWnd, NULL, TRUE); // 画面全体を最新表示に更新
+
+                MessageBox(hWnd, "制限時間になりました！", "Time Up", MB_OK | MB_ICONINFORMATION);
+            }
+            else {
+                RECT timerRect = { 440, 10, 750, 55 };
+                InvalidateRect(hWnd, &timerRect, TRUE);
+            }
+        }
+        return 0L;
+
     case WM_PAINT:      // 再描画
         return OnPaint(hWnd, uMsg, wP, lP);
 
-        return 0L;
-
-    case WM_SETFOCUS:   // ウィンドウにフォーカス
-        SetFocus(hWndHost);
         return 0L;
 
     case WM_DESTROY:    // ウィンドウが破棄された
@@ -480,6 +499,8 @@ LRESULT CALLBACK WindowProc(HWND hWnd, UINT uMsg, WPARAM wP, LPARAM lP)
         DeleteObject(hPenBlack);    // 黒ペン削除
         DeleteObject(hPenBrown);    // 茶ペン削除
         PostQuitMessage(0);
+        TimerStop();
+        KillTimer(hWnd, IDT_LIMIT_TIMER);
         return 0L;
     default:
         return DefWindowProc(hWnd, uMsg, wP, lP);  // 標準メッセージ処理
@@ -640,6 +661,15 @@ LRESULT CALLBACK OnPaint(HWND hWnd, UINT uMsg, WPARAM wP, LPARAM lP)
             LineTo(hdc, pos2[i].x, pos2[i].y);
         }
     }
+    char timeBuf[64];
+    DWORD remSec = (GetRemainingMs() + 999) / 1000; // 切り上げで残り秒数を算出
+    if (isTimerRunning) {
+        sprintf_s(timeBuf, sizeof(timeBuf), "残り時間: %lu 秒", remSec);
+    }
+    else {
+        sprintf_s(timeBuf, sizeof(timeBuf), "タイマー停止中");
+    }
+    TextOut(hdc, 440, 25, timeBuf, (int)strlen(timeBuf));
 
     EndPaint(hWnd, &ps);
 
@@ -672,6 +702,58 @@ BOOL checkMousePos(int x, int y)
         return TRUE;
     }
     return FALSE;
+}
+
+////////////////////////////////////////////////////////////////////////////////
+//
+//  タイマー関数の本体
+//
+
+void TimerStart()
+{
+    startTick = GetTickCount();         // 「今」の時刻を開始時刻として保存
+    isTimerRunning = TRUE;
+}
+
+void TimerStop()
+{
+    isTimerRunning = FALSE;
+}
+
+DWORD GetElapsedMs()
+{
+    if (!isTimerRunning) {
+        return 0;
+    }
+
+    DWORD nowTick = GetTickCount();     // 「今」の時刻を取得
+    if (nowTick >= startTick) {
+        return nowTick - startTick;
+    }
+    else {
+        return (0xFFFFFFFF - startTick) + nowTick + 1;
+    }
+}
+
+DWORD GetRemainingMs()
+{
+    if (!isTimerRunning) {
+        return TIME_LIMIT_MS;
+    }
+
+    DWORD elapsed = GetElapsedMs();
+    if (elapsed >= TIME_LIMIT_MS) {
+        return 0;
+    }
+    return TIME_LIMIT_MS - elapsed;
+}
+
+BOOL IsTimeUp()
+{
+    if (!isTimerRunning) {
+        return FALSE;
+    }
+    return (GetElapsedMs() >= TIME_LIMIT_MS) ? TRUE : FALSE;
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -727,11 +809,18 @@ std::string giveQuestion(int flag)   //戻り値：文字列(表示するため)
     std::uniform_int_distribution<int> dist(0, odaiCount - 1);
 
     if (flag == 1) {
-        int num = dist(engine);                 //numに乱数を代入
-        for (int i = 0; i < usedCount; i++) {   //被ったらもう一度
-            if (usedOdai[i] == num)
-                giveQuestion(flag);
-        }
+        int num;
+        bool isUsed;
+        do {
+            num = dist(engine);                 //numに乱数を代入
+            isUsed = false;
+            for (int i = 0; i < usedCount; i++) {   //被ったらもう一度
+                if (usedOdai[i] == num) {
+                    isUsed = true;
+                    break;
+                }
+            }
+        } while (isUsed);
 
         usedOdai[usedCount] = num;      //出題済みに記録
         usedCount++;                    //出題数に記録
@@ -749,6 +838,7 @@ int checkAnswer(int) {
     //       →numを渡す形式に変えて、別の関数でもお題の構造体にアクセスできるようにする
     //       途中に役割交代 or 回答欄のリセットを組み込む、互い(サーバ側、クライアント側)の得点の表示もする
     //       正誤判定と正解かf正解かの表示が終わったらそれぞれの処理(正解の時は役割交代をしてもう一度出題、不正解の時は回答欄をリセット)
+    return 0;
 };
 
 class RoleManager {
